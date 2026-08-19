@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """REST resource for fleet membership: the ``/instances`` collection.
 
-mp servers register themselves, heartbeat, and deregister here; operators can
-list the fleet. Endpoints operate directly on the shared ``InstanceRegistry``
-reached via the :class:`CoordinatorContext` -- membership is thin enough to need
-no service layer.
+mp servers register, heartbeat, and deregister here; operators list the fleet.
+Endpoints act directly on the shared ``InstanceRegistry`` reached via the
+:class:`CoordinatorContext`.
 """
 
 # Standard
@@ -38,18 +37,16 @@ async def register_instance(
 ) -> RegisterResponse:
     """Register (or re-register) an mp server.
 
-    The body is validated by :class:`RegisterRequest`; FastAPI returns 422 on a
-    malformed body. An empty ``instance_id`` is replaced with a generated one,
-    returned in the response so the caller learns its assigned id.
+    An empty ``instance_id`` is replaced with a generated one. FastAPI returns
+    422 on a malformed body.
 
     Returns:
         A :class:`RegisterResponse` carrying the (possibly generated) id.
     """
     instance_id = body.instance_id or f"mp-{uuid.uuid4().hex}"
     ctx = get_context(request)
-    # Capacity before membership: a memory read that finds the instance
-    # registered but its modules undeclared would report a bare byte count
-    # with no ratio, which reads as "no capacity" rather than "not yet told".
+    # Declare capacity before membership: a read in between would show bytes
+    # with no ratio, i.e. "no capacity" rather than "not yet declared".
     ctx.server_config.declare(
         instance_id,
         [
@@ -62,10 +59,9 @@ async def register_instance(
             for module in body.memory_modules
         ],
     )
-    # Wall-clock registration_time for display; monotonic last_heartbeat_time for
-    # NTP-safe stale detection (see registry.stale). register() does the
-    # exists-check and write under one lock, so the re_registered flag is correct
-    # even under concurrent registrations of the same id.
+    # registration_time is wall-clock (display); last_heartbeat_time is monotonic
+    # (NTP-safe staleness). register() checks and writes under one lock, so
+    # re_registered stays correct under concurrent same-id registrations.
     re_registered = ctx.registry.register(
         MPInstance(
             instance_id=instance_id,
@@ -87,9 +83,8 @@ async def heartbeat(instance_id: str, request: Request) -> Any:
     """Record a heartbeat for an instance.
 
     Returns:
-        ``{"instance_id": str}`` with 200 if known, or a 404 JSON error if the
-        instance is unknown (the caller should re-register via ``POST
-        /instances``).
+        ``{"instance_id": str}`` with 200, or a 404 JSON error if the instance
+        is unknown (the caller should re-register via ``POST /instances``).
     """
     if get_context(request).registry.update_heartbeat(instance_id, time.monotonic()):
         return HeartbeatResponse(instance_id=instance_id)
@@ -101,22 +96,18 @@ async def heartbeat(instance_id: str, request: Request) -> Any:
 
 @router.delete("/instances/{instance_id}")
 async def deregister_instance(instance_id: str, request: Request) -> Response:
-    """Deregister an mp server.
-
-    Idempotent: returns 204 whether or not the instance was registered.
+    """Deregister an mp server; idempotent.
 
     Returns:
-        An empty 204 response.
+        An empty 204 response, whether or not the instance was registered.
     """
     ctx = get_context(request)
     if ctx.registry.deregister(instance_id) is not None:
         logger.info("Deregistered instance %s", instance_id)
     else:
         logger.info("Instance %s not registered, skipping deregistration", instance_id)
-    # Drop the capacity declaration with the membership. A departed server's
-    # caps describe a process that no longer exists, and keeping them would
-    # grow without bound across a churning fleet. Its surviving L2 bytes are
-    # still reported, just without a ratio.
+    # Drop the capacity declaration with the membership, else it grows without
+    # bound across a churning fleet. Surviving L2 bytes still report, sans ratio.
     ctx.server_config.forget(instance_id)
     return Response(status_code=204)
 

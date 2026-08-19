@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""
-Configuration for distributed storage manager
-"""
+"""Configuration for the distributed storage manager."""
 
 # Standard
 from dataclasses import dataclass, field
@@ -104,9 +102,7 @@ def _infer_l1_devdax_overflow_from_dax_adapter(
 
 @dataclass
 class L1MemoryManagerConfig:
-    """
-    The configuration for L1 memory manager.
-    """
+    """Configuration for the L1 memory manager."""
 
     size_in_bytes: int
     """ The size of L1 memory in bytes. """
@@ -150,8 +146,7 @@ class L1MemoryManagerConfig:
                 'l1-devdax-path requires SHM to be disabled. Please set --shm-name "".'
             )
 
-        # LazyMemoryAllocator requires pinned memory support.
-        # Auto-disable on platforms that don't support it to avoid a RuntimeError.
+        # LazyMemoryAllocator requires pinned memory; disable where unsupported.
         if self.use_lazy and not current_device_spec.is_pin_supported:
             logger.warning(
                 "LazyMemoryAllocator requires memory pinning which is not "
@@ -164,11 +159,9 @@ class L1MemoryManagerConfig:
 class GdsL1Config:
     """Configuration for the GDS L1 tier.
 
-    When present on :class:`L1ManagerConfig`, the L1 medium becomes an NVMe
-    slab accessed via GPUDirect Storage DMA instead of pinned DRAM (mutually
-    exclusive with the pinned-DRAM tier in ``memory_config``). cuFile and
-    hipFile use a filesystem slab; uGDS uses a raw device. Carries the slab
-    location, capacity, backend, and DMA mode.
+    When set on :class:`L1ManagerConfig`, an NVMe slab reached via GPUDirect
+    Storage DMA replaces the pinned-DRAM L1 medium in ``memory_config``; the
+    two are mutually exclusive.
     """
 
     file_location: str
@@ -194,9 +187,7 @@ class GdsL1Config:
 
 @dataclass
 class L1ManagerConfig:
-    """
-    Special config for the L1 Object/Key manager
-    """
+    """Configuration for the L1 object/key manager."""
 
     memory_config: L1MemoryManagerConfig
     """ The memory manager configuration for L1 cache. """
@@ -217,37 +208,20 @@ def configured_l1_capacity_bytes(
 ) -> dict[L1BackendType, int]:
     """Return the configured L1 capacity of each backing medium.
 
-    The single source for "how large is L1", derived from configuration
-    rather than from a live allocator. ``L1Manager.get_memory_usage()``
-    reports the *currently backed* size, which on the default lazy tier is
-    the grown heap and therefore climbs as the pool warms; the configured
-    size is stable from boot and is the denominator an occupancy figure
-    needs.
-
-    Keyed per medium because one tier can span several: a hybrid
-    Device-DAX tier backs objects with both ``devdax`` and ``dram``, and
-    L1 cache events tag placements the same way, so capacity and usage
-    land on the same compartments.
-
-    This mirrors the tier selection in :class:`L1Manager` and the arena
-    split in ``DevDaxL1MemoryManager``; it reports the *configured*
-    topology, so devices mapped later via ``add_device`` are overflow
-    capacity and are not counted.
-
-    Expects a **normalized** config. ``normalize_storage_manager_config``
-    back-fills ``devdax_size_in_bytes`` from a matching DAX L2 adapter and
-    drops that adapter, so a hand-built config that never passed through
-    ``StorageManagerConfig.__post_init__`` reads as pure Device-DAX where
-    the deployment is hybrid. Callers that hold an
-    :class:`L1ManagerConfig` from a constructed ``StorageManagerConfig``
-    (``L1Manager``, the usage telemetry) satisfy this by construction.
+    Configured, not live: a lazy pool's backed size climbs as it warms, so only
+    the configured size is a stable occupancy denominator. Keyed per medium
+    because a hybrid Device-DAX tier backs both ``devdax`` and ``dram``, the
+    same way L1 cache events tag placements. Devices mapped later via
+    ``add_device`` are overflow and are not counted.
 
     Args:
-        config: The L1 manager configuration.
+        config: The L1 manager configuration. Must already be normalized by
+            ``normalize_storage_manager_config``; otherwise a hybrid
+            deployment reads as pure Device-DAX.
 
     Returns:
-        Configured bytes per medium, omitting mediums sized zero. Empty
-        when nothing is configured.
+        Configured bytes per medium, omitting mediums sized zero. Empty when
+        nothing is configured.
     """
     if config.gds_l1_config is not None:
         size = config.gds_l1_config.size_in_bytes
@@ -255,9 +229,8 @@ def configured_l1_capacity_bytes(
 
     memory_config = config.memory_config
     if memory_config.devdax_path:
-        # Mirrors DevDaxL1MemoryManager.__init__: an unset devdax size
-        # means the whole tier is Device-DAX, otherwise size_in_bytes is
-        # the local DRAM half of a hybrid pool.
+        # An unset devdax size means the whole tier is Device-DAX; otherwise
+        # size_in_bytes is the local DRAM half of a hybrid pool.
         devdax_size = memory_config.devdax_size_in_bytes or memory_config.size_in_bytes
         local_size = (
             memory_config.size_in_bytes if memory_config.devdax_size_in_bytes else 0
@@ -275,9 +248,7 @@ def configured_l1_capacity_bytes(
 
 @dataclass
 class EvictionConfig:
-    """
-    The configuration for eviction policies (L1 and optionally L2).
-    """
+    """Configuration for eviction policies (L1 and optionally L2)."""
 
     eviction_policy: Literal["LRU", "IsolatedLRU", "noop"]
     """ The eviction policy to use. """
@@ -297,9 +268,7 @@ class EvictionConfig:
 
 @dataclass
 class StorageManagerConfig:
-    """
-    The configuration for the distributed storage manager.
-    """
+    """Configuration for the distributed storage manager."""
 
     l1_manager_config: L1ManagerConfig
     """ The configuration for the L1 manager. """
@@ -332,8 +301,7 @@ class StorageManagerConfig:
 def normalize_storage_manager_config(config: StorageManagerConfig) -> None:
     """Normalize storage manager configuration.
 
-    This consumes a matching DAX adapter as hybrid L1 Device-DAX overflow
-    capacity.
+    Consumes a matching DAX adapter as hybrid L1 Device-DAX overflow capacity.
 
     Args:
         config: Storage manager configuration to normalize in place.
@@ -351,8 +319,8 @@ def normalize_storage_manager_config(config: StorageManagerConfig) -> None:
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     """Validate storage manager configuration.
 
-    This rejects L2 adapters that require a single contiguous L1 memory
-    descriptor when hybrid L1 Device-DAX overflow is enabled.
+    Rejects L2 adapters needing a single contiguous L1 memory descriptor when
+    hybrid L1 Device-DAX overflow is enabled.
 
     Args:
         config: Storage manager configuration to validate.
@@ -409,27 +377,15 @@ def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
 def add_storage_manager_args(
     parser: argparse.ArgumentParser,
 ) -> argparse.ArgumentParser:
-    """
-    Add storage manager configuration arguments to an existing parser.
+    """Add storage manager configuration arguments to an existing parser.
 
-    This function allows other modules to integrate storage manager arguments
-    into their own argument parsers. Arguments are organized into groups to
-    avoid naming conflicts with other modules.
+    Arguments are grouped to avoid naming conflicts with other modules.
 
     Args:
         parser: The argument parser to add arguments to.
 
     Returns:
-        argparse.ArgumentParser: The same parser with storage manager
-            arguments added.
-
-    Example:
-        >>> # In another module that needs its own arguments
-        >>> parser = argparse.ArgumentParser(description="My Application")
-        >>> parser.add_argument("--my-arg", type=str)
-        >>> add_storage_manager_args(parser)
-        >>> args = parser.parse_args()
-        >>> config = parse_args_to_config(args)
+        The same parser, with storage manager arguments added.
     """
     # L1 Memory Manager Config
     memory_group = parser.add_argument_group(
@@ -550,10 +506,7 @@ def add_storage_manager_args(
     )
 
     # L2 Policies
-    # Import here to break circular dependency:
-    # config.py <-> storage_controllers (via eviction_controller)
-    # Safe because config.py is fully initialized by the time this
-    # function is called.
+    # Imported here to break the config.py <-> storage_controllers import cycle.
     # First Party
     from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
         get_registered_prefetch_policies,
@@ -603,16 +556,12 @@ def add_storage_manager_args(
 
 
 def get_arg_parser() -> argparse.ArgumentParser:
-    """
-    Get a standalone argument parser for storage manager configuration.
+    """Get a standalone argument parser for storage manager configuration.
 
-    This creates a new parser with only storage manager arguments.
-    For integrating with other modules' parsers, use add_storage_manager_args()
-    instead.
+    Use ``add_storage_manager_args`` instead to extend an existing parser.
 
     Returns:
-        argparse.ArgumentParser: The argument parser with all storage manager
-            configuration options.
+        A new parser with all storage manager configuration options.
     """
     parser = argparse.ArgumentParser(
         description="Distributed Storage Manager Configuration"
@@ -623,14 +572,13 @@ def get_arg_parser() -> argparse.ArgumentParser:
 def parse_args_to_config(
     args: argparse.Namespace,
 ) -> StorageManagerConfig:
-    """
-    Convert parsed command line arguments to a StorageManagerConfig.
+    """Convert parsed command line arguments to a ``StorageManagerConfig``.
 
     Args:
         args: Parsed arguments from the argument parser.
 
     Returns:
-        StorageManagerConfig: The configuration object.
+        The configuration object.
     """
     shm_name = getattr(args, "shm_name", None)
     if shm_name is None:
@@ -691,17 +639,13 @@ def parse_args_to_config(
 
 
 def parse_args(args: list[str] | None = None) -> StorageManagerConfig:
-    """
-    Parse command line arguments and return a StorageManagerConfig.
-
-    This is a convenience function that combines get_arg_parser() and
-    parse_args_to_config().
+    """Parse command line arguments and return a ``StorageManagerConfig``.
 
     Args:
-        args: Optional list of arguments to parse. If None, uses sys.argv.
+        args: Arguments to parse. ``None`` uses ``sys.argv``.
 
     Returns:
-        StorageManagerConfig: The configuration object.
+        The configuration object.
     """
     parser = get_arg_parser()
     parsed_args = parser.parse_args(args)

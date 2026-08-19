@@ -1,22 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Wire schema for all usage-telemetry messages — the single source of truth.
+"""Wire schema for usage-telemetry messages.
 
-Every message that LMCache can phone home is defined in this module,
-protobuf-style: one dataclass per message, whose
-
-- **class name** is the wire ``message_type`` discriminator,
-- ``ENDPOINT`` class attribute names the stats-server endpoint it POSTs to,
-- fields are the payload keys (flat and JSON-serializable; join lists into
-  delimited strings, since the stats backend stores flat key-value pairs).
-
-:data:`USAGE_SCHEMA_VERSION` is stamped on every payload; bump it only when
-an *existing* field changes meaning — adding a message or field is not a
-schema bump.
-
-Identity fields (``session_id``, ``machine_id``) and ``deployment_mode``
-are stamped by :func:`lmcache.usage_telemetry.transport.build_usage_payload`,
-not declared here. See ``README.md`` for the full schema contract and
-extension guide.
+One dataclass per message: the class name is the wire ``message_type``,
+``ENDPOINT`` names the stats-server endpoint, and fields are the flat,
+JSON-serializable payload keys (lists joined into delimited strings).
+Identity keys and ``deployment_mode`` are stamped by
+:func:`lmcache.usage_telemetry.transport.build_usage_payload`. See
+``README.md`` for the schema contract.
 """
 
 # Future
@@ -42,18 +32,14 @@ if TYPE_CHECKING:
 
 
 USAGE_SCHEMA_VERSION = 1
-"""Version stamped on every usage payload; bump when fields change meaning."""
+"""Stamped on every payload; bump only when an existing field changes meaning."""
 
 
 class DeploymentMode(Enum):
-    """Which LMCache deployment mode produced a payload.
-
-    Stamped on every payload as the ``deployment_mode`` key.
-    """
+    """Which deployment mode produced a payload; sent as ``deployment_mode``."""
 
     SINGLE_PROCESS = "single_process"
-    """LMCache runs inside the serving engine (vLLM/SGLang/TRT-LLM
-    integrations)."""
+    """LMCache runs inside the serving engine."""
 
     MP_SERVER = "mp_server"
     """LMCache runs as a standalone multiprocess cache server."""
@@ -61,11 +47,7 @@ class DeploymentMode(Enum):
 
 @dataclass
 class UsageMessage:
-    """Base class of every wire message.
-
-    Subclasses set :attr:`ENDPOINT`; the wire ``message_type`` is the
-    subclass name.
-    """
+    """Base of every wire message; subclasses set :attr:`ENDPOINT`."""
 
     ENDPOINT: ClassVar[str] = "context"
     """Stats-server endpoint this message POSTs to."""
@@ -73,10 +55,9 @@ class UsageMessage:
 
 @dataclass
 class EnvMessage(UsageMessage):
-    """Hardware and platform environment of the reporting process.
+    """Hardware and platform environment, sent once at startup.
 
-    Sent once at startup by every reporter. Integer fields use ``0`` for
-    "unknown" (e.g. CPU count unavailable).
+    Integer fields use ``0`` for unknown.
     """
 
     provider: str
@@ -94,10 +75,7 @@ class EnvMessage(UsageMessage):
 
 @dataclass
 class EngineMessage(UsageMessage):
-    """Configuration snapshot of a single-process LMCacheEngine.
-
-    Sent once at engine startup (single-process integrations only).
-    """
+    """Config snapshot of a single-process engine, sent at startup."""
 
     chunksize: int
     local_device: str
@@ -119,11 +97,11 @@ class EngineMessage(UsageMessage):
     def from_config(
         cls, config: LMCacheEngineConfig, metadata: LMCacheMetadata
     ) -> EngineMessage:
-        """Build the message from the engine configuration and metadata.
+        """Build the message from engine config and metadata.
 
         Args:
-            config: The engine configuration to snapshot.
-            metadata: The engine metadata (model, world size, kv layout).
+            config: Engine configuration to snapshot.
+            metadata: Engine metadata (model, world size, kv layout).
 
         Returns:
             The populated message.
@@ -149,10 +127,7 @@ class EngineMessage(UsageMessage):
 
 @dataclass
 class MetadataMessage(UsageMessage):
-    """Process start time and uptime at send time.
-
-    Sent once at engine startup (single-process integrations only).
-    """
+    """Process start time and uptime, sent once at single-process startup."""
 
     start_time: str
     duration: float
@@ -160,15 +135,9 @@ class MetadataMessage(UsageMessage):
 
 @dataclass
 class MPServerMessage(UsageMessage):
-    """Configuration snapshot of a multiprocess (MP) cache server.
+    """Config snapshot of an MP cache server, sent once at startup.
 
-    Sent once at MP server startup.
-
-    Note:
-        The server's operator-facing ``instance_id`` is deliberately not
-        included: it can be operator-chosen and therefore identifying.
-        Usage messages are correlated through
-        :class:`lmcache.usage_telemetry.identity.UsageIdentity` only.
+    The operator-facing ``instance_id`` is omitted: it can be identifying.
     """
 
     lmcache_version: str
@@ -199,20 +168,17 @@ class MPServerMessage(UsageMessage):
         """Build the message from the MP server and storage configurations.
 
         Args:
-            mp_config: The MP server configuration.
-            storage_manager_config: The storage manager configuration.
+            mp_config: MP server configuration.
+            storage_manager_config: Storage manager configuration.
 
         Returns:
-            The populated message. ``l1_medium`` is one of ``"dram"``,
-            ``"gds"``, or ``"dram+devdax"``; ``l2_adapter_types`` is a
-            comma-joined list of adapter type names (empty when no L2 is
-            configured); ``l2_serde_types`` is comma-joined and aligned
-            with ``l2_adapter_types``, with an empty entry for adapters
-            that have no serde configured.
+            The populated message. ``l1_medium`` is ``"dram"``, ``"gds"``, or
+            ``"dram+devdax"``; ``l2_adapter_types`` is comma-joined adapter
+            type names (empty when no L2 is configured); ``l2_serde_types``
+            is comma-joined and positionally aligned with it, empty where an
+            adapter has no serde.
         """
-        # Import here to avoid pulling the distributed config stack into
-        # every usage_telemetry import (single-process deployments never
-        # load it).
+        # Imported lazily: single-process deployments never load this stack.
         # First Party
         from lmcache import __version__
         from lmcache.v1.distributed.config import configured_l1_capacity_bytes
@@ -222,10 +188,7 @@ class MPServerMessage(UsageMessage):
 
         l1_config = storage_manager_config.l1_manager_config
         memory_config = l1_config.memory_config
-        # Sizes come from the shared derivation so this and the fleet
-        # memory view cannot disagree about the same server. The medium
-        # label stays here: it is this message's own vocabulary, and its
-        # exact strings are part of the reported wire format.
+        # Shared derivation keeps this and the fleet memory view in agreement.
         l1_size_bytes = sum(configured_l1_capacity_bytes(l1_config).values())
         if l1_config.gds_l1_config is not None:
             l1_medium = "gds"
@@ -268,9 +231,8 @@ class MPServerMessage(UsageMessage):
 class L2ConnectorUsageMessage(UsageMessage):
     """Interval usage of one L2 adapter type on an MP cache server.
 
-    One message per active (or trafficked) adapter type per flush
-    interval; all messages of a flush share a ``sequence_number``. Key
-    counts are chunks, not tokens.
+    One message per adapter type per flush interval; all messages of a flush
+    share a ``sequence_number``. Key counts are chunks, not tokens.
     """
 
     ENDPOINT: ClassVar[str] = "l2-usage"
@@ -278,22 +240,21 @@ class L2ConnectorUsageMessage(UsageMessage):
     l2_name: str
     """Adapter type name from the factory registry (e.g. ``"dax"``)."""
     active_seconds: float
-    """Seconds of this interval the type was active; sub-interval
+    """Seconds of this interval the type was active; a sub-interval
     add/remove rounds to the full interval."""
     interval_stored_bytes: int
     interval_store_succeeded_keys: int
     interval_store_failed_keys: int
     interval_load_submitted_keys: int
     interval_load_submitted_bytes: int
-    """Bytes *requested* from L2 (load completions carry no byte count)."""
+    """Bytes requested from L2; load completions carry no byte count."""
     bytes_used: int
-    """Occupancy probe: bytes held by this type; ``-1`` when the probe
-    was unavailable for this type."""
+    """Bytes held by this type; ``-1`` when the probe was unavailable."""
     capacity_bytes: int
-    """Summed capacity of the type's capacity-bounded adapters; ``0``
-    when every adapter is unbounded/unknown."""
+    """Summed capacity of capacity-bounded adapters; ``0`` when all are
+    unbounded or unknown."""
     unbounded_adapters: int
-    """Adapters of this type without a known capacity; nonzero means
+    """Adapters of this type with unknown capacity; nonzero means
     ``bytes_used / capacity_bytes`` is not a meaningful ratio."""
     sequence_number: int
     uptime_seconds: float
@@ -302,19 +263,16 @@ class L2ConnectorUsageMessage(UsageMessage):
 
 @dataclass
 class L1UsageMessage(UsageMessage):
-    """Interval occupancy of an MP cache server's L1 pool.
-
-    One message per flush interval, probed at flush time.
-    """
+    """Interval occupancy of an MP cache server's L1 pool, probed at flush."""
 
     ENDPOINT: ClassVar[str] = "l1-usage"
 
     active_seconds: float
     """Seconds covered by this interval."""
     bytes_used: int
-    """Bytes currently held in L1; ``-1`` when the probe failed."""
+    """Bytes held in L1; ``-1`` when the probe failed."""
     capacity_bytes: int
-    """Total L1 pool capacity in bytes; ``0`` when the probe failed."""
+    """L1 pool capacity in bytes; ``0`` when the probe failed."""
     sequence_number: int
     uptime_seconds: float
     """Seconds since the reporting process started."""
@@ -322,13 +280,11 @@ class L1UsageMessage(UsageMessage):
 
 @dataclass
 class ContinuousContextMessage(UsageMessage):
-    """Interval counters flushed periodically by the continuous reporters.
+    """Interval counters flushed by the continuous reporters.
 
-    Sent by both deployment modes; distinguish by the ``deployment_mode``
-    header. ``interval_num_hit_tokens`` counts tokens actually retrieved
-    (served) from LMCache in the interval; ``interval_stored_kv_size`` is
-    exact bytes in MP mode and a kv-bytes-per-token estimate in
-    single-process mode.
+    Sent by both deployment modes. ``interval_num_hit_tokens`` counts tokens
+    actually served from LMCache; ``interval_stored_kv_size`` is exact bytes
+    in MP mode and a kv-bytes-per-token estimate in single-process mode.
     """
 
     ENDPOINT: ClassVar[str] = "cache-usage"
@@ -343,17 +299,16 @@ class ContinuousContextMessage(UsageMessage):
 
 @dataclass
 class CacheLifespanMessage(UsageMessage):
-    """Cache-entry lifespan histogram flushed with each continuous report.
+    """Cache-entry lifespan histogram, flushed with each continuous report.
 
-    Single-process mode only; measures the store-to-reuse gap per reused
-    chunk.
+    Single-process mode only; measures the store-to-reuse gap per reused chunk.
     """
 
     ENDPOINT: ClassVar[str] = "cache-lifespan"
 
     cache_lifespan_histogram: dict[float, int]
-    """Bucket lower bound (minutes) to sample count. Numeric keys become
-    strings on the wire (JSON object keys)."""
+    """Bucket lower bound (minutes) to sample count; numeric keys become
+    strings on the wire."""
     sequence_number: int
     uptime_seconds: float
     """Seconds since the reporting process started."""

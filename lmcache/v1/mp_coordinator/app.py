@@ -1,21 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """FastAPI application factory for the mp coordinator.
 
-The coordinator is a FastAPI app. Endpoints are auto-discovered from the
-``http_apis`` package (the same convention as the mp server's HTTP API) and stay
-thin, operating on the shared collaborators carried on ``app.state``: ``config``,
-``registry``, ``key_directory``, ``eviction_controller`` (which owns quota and
-usage), and the ingest layer's ``event_gate``.
-The lifespan runs background tasks for health-checking (eviction of instances
-whose heartbeats have lapsed) and the fleet L2 eviction control loop, which the
-controller owns (``FleetEvictionController.run``).
-
-Adding a capability = a new ``http_apis/<name>_api.py`` router (auto-discovered)
-that uses those shared collaborators. To push to an mp server, a future router
-resolves the instance's address from the registry (``ip`` + ``http_port``) and
-POSTs to that server's specific endpoint. A domain with real logic/state of its
-own adds a module under ``controllers/`` stashed on ``app.state`` here; thin
-domains (like membership) just use the registry directly.
+Routers are auto-discovered from the ``http_apis`` package and stay thin,
+operating on the shared collaborators on ``app.state``: ``config`` and the
+:class:`CoordinatorContext`. The lifespan runs the health-check sweep and the
+fleet L2 eviction loop (``FleetEvictionController.run``).
 """
 
 # Standard
@@ -74,15 +63,13 @@ def create_app(config: MPCoordinatorConfig) -> FastAPI:
         config: The coordinator configuration.
 
     Returns:
-        A configured FastAPI application. ``app.state`` carries the shared
-        collaborators (``config`` plus the :class:`CoordinatorContext`); all
-        ``http_apis`` routers are registered.
+        A FastAPI app with all ``http_apis`` routers registered and ``config``
+        plus the :class:`CoordinatorContext` on ``app.state``.
     """
     registry = InstanceRegistry()
     key_directory = KeyDirectory()
     if config.enable_blend_lookup:
-        # Only now does the directory hash chunk content: chunk_size is the
-        # match window (the fleet chunk), blend_probe_stride the probe density.
+        # chunk_size is the match window; probe_stride the probe density.
         key_directory.enable_blend_lookup(
             chunk_size=config.chunk_size, probe_stride=config.blend_probe_stride
         )
@@ -92,17 +79,14 @@ def create_app(config: MPCoordinatorConfig) -> FastAPI:
     )
     prefetch_manager = PrefetchManager()
     # Memory pressure's two halves: usage from the event stream, capacity
-    # declared at registration. Kept apart because they arrive on different
-    # channels at very different rates.
+    # declared at registration.
     memory_usage = MemoryUsageTracker()
     server_config = ServerConfigRegistry()
-    # Resolves pin requests' token_ids to object keys; must match the fleet's
-    # chunk size and hash algorithm (see MPCoordinatorConfig).
+    # Must match the fleet's chunk size and hash algorithm.
     token_hasher = TokenHasher(
         chunk_size=config.chunk_size, hash_algorithm=config.hash_algorithm
     )
-    # Ingest layer: the gate admits, the broadcaster fans out. Adding a
-    # consumer of the fleet's cache-event stream is a register call here.
+    # Ingest layer: the gate admits, the broadcaster fans out to consumers.
     event_broadcaster = CacheEventBroadcaster()
     event_broadcaster.register_consumer(key_directory)
     event_broadcaster.register_consumer(eviction_controller)
@@ -129,9 +113,7 @@ def create_app(config: MPCoordinatorConfig) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         """Start background tasks and clean up resources on shutdown."""
-        # Shared async client for outbound coordinator → MP server
-        # calls (eviction dispatch). Created inside the lifespan so it
-        # binds to the running event loop.
+        # Created here so it binds to the running event loop.
         outbound_client = httpx.AsyncClient(timeout=30.0)
         app.state.outbound_client = outbound_client
         health_task = None
@@ -160,7 +142,6 @@ def create_app(config: MPCoordinatorConfig) -> FastAPI:
 
     app = FastAPI(title="LMCache MP Coordinator", version="1.0.0", lifespan=lifespan)
     app.state.ctx = ctx
-    # Out-of-context collaborator kept on app.state directly.
     app.state.config = config
 
     apis_path = Path(__file__).parent / "http_apis"

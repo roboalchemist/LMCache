@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Typed per-app context for the coordinator's HTTP handlers.
 
-Instead of each handler reaching into ``request.app.state`` with stringly-typed
-``getattr`` calls, handlers resolve a single :class:`CoordinatorContext` via
-:func:`get_context`. The context is built complete in ``create_app``. The
-outbound HTTP client is deliberately *not* part of it: it must bind to the
-running event loop, so the lifespan parks it on ``app.state`` and dispatch
-handlers fetch it via :func:`get_outbound_client`.
+Handlers resolve a single :class:`CoordinatorContext` via :func:`get_context`;
+``create_app`` builds it complete. The outbound HTTP client is not part of it
+because it must bind to the running event loop: the lifespan parks it on
+``app.state``, reachable via :func:`get_outbound_client`.
 """
 
 # Standard
@@ -35,21 +33,17 @@ class CoordinatorContext:
 
     Attributes:
         registry: Fleet membership (``MPInstance`` by ``instance_id``).
-        eviction_controller: The fleet L2 eviction control loop. Owns the
-            quota registry (``.quota``), the usage view (``.usage``), and
-            the L2 pin set.
+        eviction_controller: Fleet L2 eviction loop; owns ``.quota``,
+            ``.usage``, and the L2 pin set.
         prefetch_manager: Warm-prefetch proxy to MP servers.
-        token_hasher: Resolves a pin request's ``token_ids`` to object keys
-            (configured to match the fleet's ``chunk_size`` / ``hash_algorithm``).
-        key_directory: Fleet-wide key → placements directory built from
-            MP-server cache events (eventually consistent).
-        event_gate: Ingest entry point for the fleet cache-event stream
-            (``POST /events``).
-        memory_usage: Per-``(instance, tier, backend)`` byte usage, the
-            numerator of a memory-pressure reading. A second view over the
-            same admitted event stream as ``eviction_controller.usage``,
-            which folds that axis away to aggregate by ``cache_salt``.
-        server_config: Each MP server's declared module capacities, the
+        token_hasher: Resolves ``token_ids`` to object keys, configured to
+            match the fleet's ``chunk_size`` / ``hash_algorithm``.
+        key_directory: Fleet-wide key → placements directory, eventually
+            consistent with MP-server cache events.
+        event_gate: Ingest entry point for the fleet cache-event stream.
+        memory_usage: Per-``(instance, tier, backend)`` byte usage; the
+            numerator of a memory-pressure reading.
+        server_config: Declared module capacities per MP server, the
             denominator. Populated at registration.
     """
 
@@ -73,8 +67,7 @@ def get_context(request: Request) -> CoordinatorContext:
         The shared :class:`CoordinatorContext`.
 
     Raises:
-        RuntimeError: If the context is not initialized (wired by
-            ``create_app``, so this should not happen in practice).
+        RuntimeError: If the context is not initialized.
     """
     ctx = getattr(request.app.state, "ctx", None)
     if ctx is None:
@@ -83,7 +76,7 @@ def get_context(request: Request) -> CoordinatorContext:
 
 
 def get_outbound_client(request: Request) -> httpx.AsyncClient:
-    """Return the lifespan-bound outbound client, or raise if unset.
+    """Return the lifespan-bound outbound client.
 
     Args:
         request: The FastAPI request.
@@ -92,8 +85,7 @@ def get_outbound_client(request: Request) -> httpx.AsyncClient:
         The shared outbound :class:`httpx.AsyncClient`.
 
     Raises:
-        RuntimeError: If accessed before the lifespan filled it in (e.g. a bare
-            app with no startup).
+        RuntimeError: If accessed before the lifespan filled it in.
     """
     client = getattr(request.app.state, "outbound_client", None)
     if client is None:
