@@ -54,7 +54,7 @@ class L1ObjectState:
         """Check if the object is available for read.
 
         Returns:
-            True if the object is not write-locked.
+            True if the object is not write-locked, False otherwise.
         """
         return not self.write_lock.is_locked()
 
@@ -62,7 +62,8 @@ class L1ObjectState:
         """Check if the object is available for write.
 
         Returns:
-            True if the object is unlocked and not temporary.
+            True if the object is not write-locked and has no read locks
+            and is not a temporary object, False otherwise.
         """
 
         return (
@@ -86,8 +87,8 @@ def l1_mgr_synchronized(func):
 
 L1OperationResult = tuple[L1Error, MemoryObj | None]
 
-# Bounds the lock count of a single reserve_read / finish_read call so it
-# cannot hold the global lock for too long.
+# Upper bound for the count parameter in reserve_read / finish_read
+# to prevent a single call from holding the global lock for too long.
 MAX_READ_LOCK_COUNT = 128
 
 
@@ -95,7 +96,8 @@ def _validate_extra_count(extra_count: int) -> int:
     """Validate and clamp extra_count.
 
     Args:
-        extra_count: Extra lock count on top of the default 1 lock.
+        extra_count: Extra lock count on top of the
+            default 1 lock.
 
     Returns:
         Clamped value in [0, MAX_READ_LOCK_COUNT - 1].
@@ -120,12 +122,8 @@ def _validate_extra_count(extra_count: int) -> int:
 def _l1_usage_ratio_or_zero(target: "L1Manager | None") -> float:
     """Return ``target.get_memory_usage()`` as a 0.0-1.0 ratio.
 
-    Args:
-        target: The manager to read, or None.
-
-    Returns:
-        The used/total ratio, or 0.0 when ``target`` is None or total is
-        zero, so the observable-gauge callback never raises during scrape.
+    Returns 0.0 when ``target`` is None or ``total_bytes`` is zero so the
+    observable-gauge callback never raises during scrape.
     """
     if target is None:
         return 0.0
@@ -181,8 +179,10 @@ class L1Manager:
     For every operation on list of keys, the operation is atomic
     """
 
-    # The OTel SDK honors only the first gauge registration, so the callback
-    # reads the most recently built instance via ``_gauge_target``.
+    # Singleton dispatch for ``lmcache_mp.l1_memory_usage_bytes``: tests may
+    # construct multiple L1Managers but the OTel SDK only honors the first
+    # gauge registration, so the callback reads from the most recently built
+    # instance via ``_gauge_target``.
     _gauge_registered: bool = False
     _gauge_target: "L1Manager | None" = None
 
@@ -191,7 +191,8 @@ class L1Manager:
 
         self._objects: dict[ObjectKey, L1ObjectState] = {}
 
-        # GDS, Device-DAX, and CPU L1 are mutually exclusive tiers.
+        # GDS, Device-DAX, and CPU L1 are mutually exclusive tiers. Each tier
+        # owns its backing allocator instead of branching inside the CPU path.
         self._memory_manager: L1ManagerProtocol
         if config.gds_l1_config is not None:
             self._memory_manager = GDSL1MemoryManager(config.gds_l1_config)
@@ -202,8 +203,7 @@ class L1Manager:
         else:
             self._memory_manager = L1MemoryManager(config.memory_config)
 
-        # Retained so configured capacity comes from config, not live
-        # allocator state.
+        # Retained so configured capacity comes from one source.
         self._config = config
         self._write_ttl_seconds = config.write_ttl_seconds
         self._read_ttl_seconds = config.read_ttl_seconds
@@ -250,18 +250,22 @@ class L1Manager:
         """Reserve read access for the given keys.
 
         Args:
-            keys: The object keys to reserve read access for.
-            extra_count: Extra read locks beyond the default 1; total locks
-                per key = 1 + extra_count. Used when several workers each
-                consume one read lock for the same key (e.g. MLA with TP > 1).
+            keys: The list of object keys to reserve
+                read access for.
+            extra_count: Extra read locks on top of the
+                default 1 lock.  Total locks acquired per
+                key = 1 + extra_count.  Useful when multiple
+                workers each consume one read lock for the
+                same key (e.g. MLA models with TP > 1).
 
         Returns:
-            A dictionary mapping each object key to
-            (L1Error, MemoryObj | None).
+            A dictionary mapping each object key to a tuple
+            of (L1Error, Optional[MemoryObj]).
 
         Errors:
             KEY_NOT_EXIST: The key does not exist.
-            KEY_NOT_READABLE: The key exists but is not readable.
+            KEY_NOT_READABLE: The key exists but is not
+                readable.
         """
         extra_count = _validate_extra_count(extra_count)
         total = 1 + extra_count
@@ -277,8 +281,9 @@ class L1Manager:
                 ret[key] = (L1Error.KEY_NOT_READABLE, None)
                 continue
 
-            # TODO(perf): add a count argument to TTLLock.lock() to avoid the
-            # Python for-loop overhead.
+            # TODO(perf): support a count argument in
+            # TTLLock.lock() to avoid Python for-loop
+            # overhead (TTLLock is C++ std::atomic).
             for _ in range(total):
                 entry.read_lock.lock()
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
@@ -299,20 +304,22 @@ class L1Manager:
         self,
         keys: list[ObjectKey],
     ) -> dict[ObjectKey, L1OperationResult]:
-        """Read read-locked objects without adding new read locks.
+        """Unsafe read the read-locked objects without adding new read locks.
 
-        Must be called between ``reserve_read`` and ``finish_read``.
+        This method does not acquire read locks. Therefore, the caller need
+        to make sure the `unsafe_read` is called between `reserve_read` and
+        `finish_read` calls.
 
         Args:
-            keys: The object keys to read.
+            keys: The list of object keys to read.
 
         Returns:
-            A dictionary mapping each object key to
-            (L1Error, MemoryObj | None).
+            A dictionary mapping each object key to a tuple of
+            (L1Error, Optional[MemoryObj]).
 
         Errors:
             KEY_NOT_EXIST: The key does not exist.
-            KEY_NOT_READABLE: The key is not read-locked.
+            KEY_NOT_READABLE: The key is not readable (in this case, not read-locked).
         """
         ret: dict[ObjectKey, L1OperationResult] = {}
 
@@ -338,20 +345,26 @@ class L1Manager:
     ) -> dict[ObjectKey, L1Error]:
         """Finish read access for the given keys.
 
-        Deletes a temporary object once its read count reaches zero.
+        Will delete the object if it is temporary and read
+        count reaches zero.
 
         Args:
-            keys: The object keys to finish read access for.
-            extra_count: Extra read locks to release; must match the
-                ``extra_count`` of the matching ``reserve_read``.
+            keys: The list of object keys to finish read
+                access for.
+            extra_count: Extra read locks to release on top
+                of the default 1.  Must match the
+                ``extra_count`` used in the corresponding
+                ``reserve_read`` call.
 
         Returns:
-            A dictionary mapping each object key to an L1Error.
+            A dictionary mapping each object key to an
+            L1Error.
 
         Errors:
             KEY_NOT_EXIST: The key does not exist.
-            KEY_IN_WRONG_STATE: The key is write-locked or not read-locked,
-                so the reader may have read inconsistent data.
+            KEY_IN_WRONG_STATE: The key is write-locked or
+                non-read-locked, which means the reader may
+                read inconsistent data.
         """
         extra_count = _validate_extra_count(extra_count)
         total = 1 + extra_count
@@ -389,8 +402,9 @@ class L1Manager:
                 ret[key] = L1Error.KEY_IN_WRONG_STATE
                 continue
 
-            # TODO(perf): add a count argument to TTLLock.unlock() to avoid
-            # the Python for-loop overhead.
+            # TODO(perf): support a count argument in
+            # TTLLock.unlock() to avoid Python for-loop
+            # overhead (TTLLock is C++ std::atomic).
             for _ in range(total):
                 entry.read_lock.unlock()
             if entry.is_temporary and not entry.read_lock.is_locked():
@@ -830,14 +844,11 @@ class L1Manager:
     def get_configured_capacity_bytes(self) -> dict[L1BackendType, int]:
         """Return the configured capacity of each L1 backing medium.
 
-        Unlike :meth:`get_memory_usage`'s total, which some allocators
-        report as the currently grown heap, this is the operator-declared
-        size and is therefore stable from boot -- the correct denominator
-        for an occupancy figure.
+        Unlike :meth:`get_memory_usage`'s total, which can be the grown heap,
+        this is the declared size and is stable from boot.
 
         Returns:
-            Configured bytes per medium; a hybrid tier reports one entry
-            per medium, and mediums sized zero are omitted.
+            Configured bytes per medium; mediums sized zero are omitted.
         """
         return configured_l1_capacity_bytes(self._config)
 
@@ -869,14 +880,9 @@ class L1Manager:
             if entry.is_temporary:
                 temporary += 1
         used, total = self._memory_manager.get_memory_usage()
-        # ``memory_total_bytes`` is whatever the allocator currently backs,
-        # which on the default lazy tier is the grown heap rather than the
-        # operator's cap -- so it climbs as the pool warms up.
-        # ``memory_configured_bytes`` is the declared size, stable from boot.
-        # Reported as one number to match this dict's flat shape; the
-        # per-medium split (a hybrid Device-DAX tier spans two) is available
-        # from ``get_configured_capacity_bytes()``. ``0`` means nothing was
-        # configured.
+        # ``memory_total_bytes`` is what the allocator currently backs (the
+        # grown heap on the lazy tier); this is the declared size. Summed to
+        # match this dict's flat shape; ``0`` means undeclared.
         configured = sum(self.get_configured_capacity_bytes().values())
         return {
             "is_healthy": self._memory_manager.memcheck(),

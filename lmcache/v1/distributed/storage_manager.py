@@ -79,8 +79,10 @@ class StorageManager:
         )
         self._eviction_controller.start()
 
-        # L2 adapters. A config with ``serde_config`` is wrapped so serde
-        # stays transparent to the controllers.
+        # L2 adapters and store controller. When an adapter config carries
+        # a ``serde_config``, the adapter is wrapped with
+        # ``SerdeL2AdapterWrapper`` so controllers see a plain L2 adapter
+        # and serde is transparent.
         self._l1_memory_desc = self._l1_manager.get_l1_memory_desc()
         self._next_adapter_id = 0
         # Serializes add_l2_adapter / delete_l2_adapter against each other.
@@ -100,11 +102,21 @@ class StorageManager:
             use_eventfd=HAS_EVENTFD,
         )
 
-        # Per-cache_salt quota registry. Always created so the HTTP layer has
-        # a stable reference; holds no OS resources, so no cleanup on close.
+        # Per-cache_salt quota registry. Shared across the L2 eviction
+        # controller (reads quotas each cycle) and the HTTP quota
+        # endpoints (CRUD). Present even when no adapter uses
+        # IsolatedLRU so the HTTP layer has a stable ``quota_manager``
+        # reference. No explicit cleanup on close — the registry is
+        # just a dict protected by a lock and has no OS resources.
         self._quota_manager = QuotaManager()
 
-        # L2 eviction, over the adapters _should_enable_l2_eviction accepts.
+        # Unified L2 eviction controller for all adapters with eviction
+        # config. Aggregate-usage policies (``LRU``, ``noop``) need
+        # ``max_capacity_bytes > 0`` to compute a usage fraction;
+        # adapters without capacity are skipped for those. Isolated
+        # policies (``IsolatedLRU``) operate on per cache_salt byte
+        # counts which the base class tracks regardless of capacity,
+        # so they are wired up unconditionally.
         l2_eviction_states: list[L2AdapterEvictionState] = []
         for adapter_id, ac in zip(
             self._l2_adapters, config.l2_adapter_config.adapters, strict=True
@@ -124,8 +136,9 @@ class StorageManager:
         )
         self._l2_eviction_controller.start()
 
-        # Controllers key their own copies by ``descriptor.index``
-        # (== adapter_id) and learn of later changes via add/remove_adapter.
+        # Controllers receive the initial set as ordered lists; they key
+        # their own copies by ``descriptor.index`` (== adapter_id) and learn
+        # of later changes via add_adapter/request_remove_adapter.
         self._store_controller = StoreController(
             l1_manager=self._l1_manager,
             l2_adapters=list(self._l2_adapters.values()),
@@ -134,6 +147,7 @@ class StorageManager:
         )
         self._store_controller.start()
 
+        # Prefetch controller
         self._prefetch_controller = PrefetchController(
             l1_manager=self._l1_manager,
             l2_adapters=list(self._l2_adapters.values()),
@@ -143,6 +157,8 @@ class StorageManager:
         )
         self._prefetch_controller.start()
 
+        # L2 usage gauge — one observation per adapter, tagged by
+        # ``l2_name``.  Parallel to L1Manager's ``l1_memory_usage_bytes``.
         register_gauge(
             "lmcache.l2",
             "lmcache_mp.l2_usage_bytes",
@@ -161,17 +177,22 @@ class StorageManager:
         layout_desc: MemoryLayoutDesc,
         mode: Literal["new", "update", "all"],
     ) -> dict[ObjectKey, MemoryObj]:
-        """Reserve objects for writing into the storage manager.
+        """
+        Reserve the object for writing into the storage manager.
 
         Args:
-            keys: Object keys to reserve.
-            layout_desc: Memory layout of the objects to reserve.
-            mode: ``"new"`` reserves only non-existent keys, ``"update"``
-                only existing ones, ``"all"`` every writable key.
+            keys (list[ObjectKey]): List of object keys to reserve for writing.
+            layout_desc (MemoryLayoutDesc): Description of the memory layout
+                for the objects to be reserved.
+            mode (Literal["new", "update", "all"]): Reservation mode.
+            - "new": Reserve only new objects that do not exist.
+            - "update": Reserve only existing objects for update.
+            - "all": Reserve all writable objects regardless of existence.
 
         Returns:
-            Reserved memory objects by key. Keys that could not be reserved
-            (out of memory, write conflict) are absent.
+            dict[ObjectKey, MemoryObj]: A dictionary mapping object keys to their
+                reserved memory objects. Note that not all requested keys could be
+                reserved (e.g., out of memory or write conflict)
         """
         reserve_result = self._l1_manager.reserve_write(
             keys=keys,
@@ -211,10 +232,11 @@ class StorageManager:
         self,
         keys: list[ObjectKey],
     ) -> None:
-        """Finish writing the objects into the storage manager.
+        """
+        Finish writing the objects into the storage manager.
 
         Args:
-            keys: Object keys that have been written.
+            keys (list[ObjectKey]): List of object keys that have been written.
         """
         finish_result = self._l1_manager.finish_write(keys)
         successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
@@ -236,21 +258,32 @@ class StorageManager:
         self,
         keys: list[ObjectKey],
     ) -> Iterator[list[MemoryObj] | None]:
-        """Read prefetched objects from L1.
+        """
+        Read the memory objects from L1 storage that has been prefetched beforehand.
+        Yielding an optional list of memory objects corresponding to the requested
+        keys. If any the object is not found in L1, None is yielded.
 
         Args:
-            keys: Object keys to read.
+            keys (list[ObjectKey]): List of object keys to reserve for reading.
 
         Returns:
-            Iterator yielding the memory objects for ``keys``, or None if any
-            key is missing from L1.
+            Iterator[list[MemoryObj] | None]: An iterator yielding an optional list of
+                memory objects corresponding to the requested keys.
 
         Note:
-            Read locks on the successfully read objects are released on exit
-            whenever None is yielded or the caller raises.
+            If any object is not found in L1 storage, None is yielded. In this case,
+            this function will release release the read lock of all successfully read
+            memory objects when exiting the context.
+
+            If the caller raised exception during the processing of the yielded memory
+            objects, this function will ensure that the read locks will be decreased.
         """
-        # Manual trace events: ``@enable_tracing`` cannot wrap a
-        # ``@contextmanager`` generator.
+        # Manual TRACE_CALL emission for the context manager.  The
+        # ``@enable_tracing`` decorator cannot wrap a ``@contextmanager``
+        # generator function (it would publish the call to the wrapper
+        # rather than to ``__enter__``).  Emit enter/exit events
+        # directly, gated on the tracing flag for zero overhead when
+        # disabled.
         if is_tracing_enabled():
             publish_call_event(
                 "lmcache.v1.distributed.storage_manager."
@@ -804,21 +837,15 @@ class StorageManager:
     def get_memory_capacities(self) -> list[ModuleMemoryCapacity]:
         """Report every memory compartment's configured capacity.
 
-        The declaration an MP server sends the coordinator at
-        registration, joined there against event-derived usage to yield a
-        pressure reading. Capacity is configuration, so this is read once
-        per registration rather than polled.
-
-        L1 is reported per backing medium (a hybrid Device-DAX tier spans
-        two). L2 is reported per adapter, keeping each adapter's own
-        ``shared`` flag: a pool several instances mount is fleet-scoped
-        and must be counted once, not once per mount. An adapter whose
-        ``get_usage()`` raises is skipped rather than reported with a
-        wrong capacity.
+        Sent to the coordinator at registration and joined there against
+        event-derived usage. L1 is reported per backing medium; L2 per
+        adapter, keeping each adapter's ``shared`` flag so a pool several
+        instances mount is counted once. An adapter whose ``get_usage()``
+        raises is skipped rather than reported with a wrong capacity.
 
         Returns:
-            One entry per compartment. Adapters that declare no limit
-            appear with ``capacity_bytes == 0``, meaning unknown.
+            One entry per compartment. ``capacity_bytes == 0`` means the
+            adapter declares no limit.
         """
         capacities = [
             ModuleMemoryCapacity(

@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HTTP request/response schemas for the mp coordinator REST API.
+"""Shared request/response schemas for the mp coordinator REST API.
 
 These Pydantic models are the wire contract between the coordinator and mp
-servers: both sides import them, so the schema is defined in one place.
+servers. The coordinator uses them to validate requests and shape responses; an
+mp server (when it registers) imports the same models to build its request
+bodies and parse replies, so both sides agree on the schema in one place.
+
+This module holds HTTP models only.
 """
 
 # Standard
@@ -29,6 +33,9 @@ from lmcache.v1.mp_coordinator.key_directory import Placement
 def encode_tokens(tokens: "list[int] | np.ndarray") -> str:
     """Encode token ids into a compact base64 wire string.
 
+    Token ids fit in ``uint32``, so a little-endian ``uint32`` buffer is far
+    smaller than a JSON integer list and decodes in one ``np.frombuffer`` call.
+
     Args:
         tokens: Token ids (a ``list[int]`` or any array castable to ``uint32``).
 
@@ -46,7 +53,8 @@ def decode_tokens(tokens_b64: str) -> np.ndarray:
         tokens_b64: Base64 of a little-endian ``uint32`` token buffer.
 
     Returns:
-        A ``uint64`` array of token ids, widened to feed the hashers directly.
+        A ``uint64`` array of token ids (widened so it feeds the hashers
+        directly).
 
     Raises:
         ValueError: If ``tokens_b64`` is not valid base64 or not a multiple of
@@ -70,18 +78,17 @@ def decode_tokens(tokens_b64: str) -> np.ndarray:
 class ModuleCapacityModel(BaseModel):
     """One memory compartment's declared capacity, sent at registration.
 
-    A compartment is the L1 pool or one L2 adapter, keyed on the same
+    A compartment is the L1 pool or one L2 adapter, on the same
     ``(tier, backend)`` axis cache events report placements on.
 
     Attributes:
-        tier: ``l1`` or ``l2``. ``all`` is rejected -- it names no single
-            compartment.
+        tier: ``l1`` or ``l2``; ``all`` is rejected.
         backend: Storage backend within the tier (``"dram"``, ``"s3"``, ...).
             Non-empty.
         capacity_bytes: Declared capacity. ``0`` means undeclared, reported as
             unknown rather than as full.
-        shared: ``True`` when several instances mount this same pool, so its
-            capacity is fleet-scoped and must not be summed.
+        shared: ``True`` when several instances mount this pool, so its
+            capacity must not be summed.
     """
 
     tier: Tier
@@ -92,7 +99,7 @@ class ModuleCapacityModel(BaseModel):
     @field_validator("tier")
     @classmethod
     def _reject_tier_all(cls, value: Tier) -> Tier:
-        """Reject ``Tier.ALL``.
+        """Reject ``Tier.ALL``, which names no single compartment.
 
         Args:
             value: The submitted tier.
@@ -112,15 +119,19 @@ class RegisterRequest(BaseModel):
     """Body of a ``POST /instances`` registration request.
 
     Attributes:
-        instance_id: Identifier of the mp server. Empty means the coordinator
-            generates one and returns it.
-        ip: IP/host of the mp server's HTTP server. Non-empty.
-        http_port: Port of the mp server's HTTP server.
+        instance_id: Identifier of the mp server. Optional -- if empty (or
+            whitespace-only), the coordinator generates one and returns it.
+        ip: IP/host of the mp server's HTTP server. Whitespace is stripped and a
+            blank value is rejected, since the coordinator calls this address.
+        http_port: Port of the mp server's HTTP server, which the coordinator
+            calls to push work to this instance.
         metadata: Free-form registration hints.
-        p2p_advertised_url: URL advertised for peer-to-peer transfers. Empty
-            when the instance does not participate in P2P.
-        mq_port: Port of the instance's ZMQ server for P2P lookup/unlock RPCs,
-            reachable at the instance's ``ip``. 0 when P2P is disabled.
+        p2p_advertised_url: URL the instance advertises for peer-to-peer
+            transfers. Optional -- empty when the instance does not participate
+            in P2P.
+        mq_port: Port of the instance's ZMQ message-queue server that P2P peers
+            send lookup/unlock RPCs to, reachable at the instance's ``ip``.
+            Optional -- 0 when P2P is disabled.
         memory_modules: Per-compartment memory capacities (L1 pool, one entry
             per L2 adapter). Empty means nothing was declared, and usage is
             then reported without a pressure ratio. A re-registration replaces
@@ -166,7 +177,7 @@ class SetQuotaRequest(BaseModel):
 
     Attributes:
         limit_gb: Non-negative byte budget in GiB.
-        tier: Cache tier the quota applies to (only ``l2`` today).
+        tier: Cache tier the quota applies to (only ``l2`` is supported today).
     """
 
     limit_gb: float = Field(ge=0.0)
@@ -191,8 +202,9 @@ class QuotaConfigRequest(BaseModel):
     """Body of ``PUT /quota/config``.
 
     Attributes:
-        default_limit_gb: Byte budget in GiB for salts with no explicit quota
-            entry. ``None`` leaves unquota'd salts exempt from eviction.
+        default_limit_gb: Byte budget in GiB applied to salts with no
+            explicit quota entry. ``None`` (default) leaves unquota'd
+            salts exempt from eviction.
         tier: Cache tier the config applies to (only ``l2`` today).
     """
 
@@ -204,8 +216,8 @@ class QuotaConfigResponse(BaseModel):
     """Reply to ``GET`` / ``PUT /quota/config``.
 
     Attributes:
-        default_limit_gb: Current default limit in GiB, or ``None`` when
-            unquota'd salts are exempt from eviction.
+        default_limit_gb: Current default limit in GiB, or ``None``
+            when unquota'd salts are exempt from eviction.
     """
 
     default_limit_gb: float | None
@@ -251,14 +263,15 @@ class ModuleMemoryStatus(BaseModel):
     Attributes:
         tier: ``l1`` or ``l2``.
         backend: Storage backend within the tier.
-        shared: ``True`` for a fleet-shared pool, whose bytes are counted once
-            for the fleet, not once per mounting instance.
-        used_bytes: Bytes currently held, derived from the admitted cache-event
-            stream.
-        capacity_bytes: Declared capacity, or ``0`` when undeclared.
+        shared: ``True`` for a fleet-shared pool, whose bytes are counted
+            once for the fleet, not once per mounting instance.
+        used_bytes: Bytes held, derived from the admitted cache-event stream.
+        capacity_bytes: Declared capacity, or ``0`` when none was declared.
         usage_ratio: ``used_bytes / capacity_bytes``, or ``None`` when no
-            capacity was declared -- unknown, not empty. Not clamped: a value
-            above ``1.0`` exposes a cap smaller than what the tier admitted.
+            capacity was declared -- ``None``, not a sentinel, since a number
+            would be read as a real occupancy. Values above ``1.0`` are not
+            clamped: they mean the declared cap disagrees with what the tier
+            admitted.
     """
 
     tier: Tier
@@ -274,12 +287,11 @@ class InstanceMemoryStatus(BaseModel):
 
     Attributes:
         instance_id: The server this describes.
-        registered: ``True`` when the server is currently in the instance
-            registry. A deregistered server can still hold L2 bytes.
-        declared_capacity: ``True`` when the server declared any module
-            capacity at registration. When ``False`` every module's
-            ``usage_ratio`` is ``None``.
-        modules: Its privately-owned compartments, sorted by tier then backend.
+        registered: ``True`` when currently in the instance registry. A
+            deregistered server can still hold L2 bytes, so ``False`` is valid.
+        declared_capacity: ``True`` when any module capacity was declared.
+            When ``False`` every module's ``usage_ratio`` is ``None``.
+        modules: Privately-owned compartments, sorted by tier then backend.
             Shared pools are reported at the fleet level instead.
     """
 
@@ -295,8 +307,8 @@ class FleetMemoryResponse(BaseModel):
     Attributes:
         instances: Per-server status, sorted by ``instance_id``.
         shared_modules: Fleet-shared compartments, counted once. Capacity is
-            reported only when every declaring server agrees on it; a
-            disagreement is reported as undeclared.
+            reported only when every declaring server agrees; a disagreement
+            reads as undeclared.
     """
 
     instances: list[InstanceMemoryStatus] = Field(default_factory=list)
@@ -324,7 +336,7 @@ class CacheEventsRequest(BaseModel):
             value: The hydrated batches.
 
         Returns:
-            The unchanged batches.
+            The unchanged batches once every constraint holds.
 
         Raises:
             ValueError: If an entry's key cannot convert into an
@@ -353,16 +365,22 @@ class CacheEventsResponse(BaseModel):
 class DirectoryLookupRequest(BaseModel):
     """Body of ``POST /directory/lookup``.
 
-    Supply exactly one of ``keys`` (resolve directly) or ``token_ids`` (resolve
-    a token sequence to its complete chunks' keys). Chunk hashes are
-    prefix-chained, so the tokens form needs the request's **full** sequence
-    from position 0; trailing incomplete chunks are ignored.
+    Supply exactly one of the two lookup forms:
+
+    * ``keys`` — resolve these keys directly.
+    * ``token_ids`` (with ``model_name`` / ``world_size``) — resolve a
+      request's token sequence to the object keys of its complete
+      chunks, the same fan-out the pin APIs use. Chunk hashes are
+      prefix-chained, so this must be the request's **full** token
+      sequence from position 0; a mid-request slice resolves to
+      different keys. Trailing incomplete chunks are ignored.
 
     Attributes:
         keys: The keys to resolve (keys form).
         token_ids: The request's full token sequence (tokens form).
         model_name: Model whose rank fan-out to use (tokens form).
-        world_size: World size selecting the per-rank fan-out (tokens form).
+        world_size: World size selecting the per-rank fan-out
+            (tokens form).
         cache_salt: Per-tenant isolation salt applied to produced keys
             (tokens form).
     """
@@ -382,7 +400,7 @@ class DirectoryLookupRequest(BaseModel):
             value: The hydrated keys.
 
         Returns:
-            The unchanged keys.
+            The unchanged keys once each converts to an ``ObjectKey``.
 
         Raises:
             ValueError: If a key cannot convert into an ``ObjectKey``.
@@ -396,7 +414,7 @@ class DirectoryLookupRequest(BaseModel):
         """Enforce that exactly one lookup form is supplied.
 
         Returns:
-            The unchanged request.
+            The unchanged request once exactly one form is present.
 
         Raises:
             ValueError: If both or neither of ``keys`` / ``token_ids``
@@ -414,8 +432,8 @@ class DirectoryKeyPlacements(BaseModel):
 
     Attributes:
         key: The resolved key, echoed back.
-        placements: Known placements; empty when the directory knows nothing
-            about the key.
+        placements: Known placements; empty when the directory knows
+            nothing about the key.
         token_ids: The chunk's token ids; empty when unknown.
     """
 
@@ -428,10 +446,11 @@ class DirectoryLookupResponse(BaseModel):
     """Reply to ``POST /directory/lookup``.
 
     Attributes:
-        chunks: Complete chunks the request resolved to -- the sequence's chunk
-            count (tokens form) or the number of requested keys (keys form).
-        results: One entry per resolved key, in request order (tokens form:
-            ``chunks`` x per-rank fan-out).
+        chunks: Complete chunks the request resolved to — the token
+            sequence's chunk count (tokens form) or the number of
+            requested keys (keys form).
+        results: One entry per resolved key, in request order (tokens
+            form: ``chunks`` x per-rank fan-out).
     """
 
     chunks: int = 0
@@ -479,13 +498,16 @@ class BlendLookupRequest(BaseModel):
     @field_validator("tokens_b64")
     @classmethod
     def _validate_tokens_b64(cls, value: str) -> str:
-        """Reject a malformed token buffer here (422, not a handler-side 500).
+        """Reject a malformed token buffer at request validation.
+
+        Validating here returns 422 rather than the 500 a decode failure
+        inside the handler would produce.
 
         Args:
             value: The base64 ``tokens_b64`` field.
 
         Returns:
-            The unchanged value.
+            The unchanged value once it is confirmed decodable.
 
         Raises:
             ValueError: If ``value`` is not valid base64 or not a whole
@@ -514,8 +536,8 @@ class BlendLookupResponse(BaseModel):
     """Reply to ``POST /directory/blend-lookup``.
 
     Attributes:
-        matches: Matched chunks, ascending by ``cur_st``. They may overlap in
-            the query; the caller resolves overlaps.
+        matches: Matched chunks, ascending by ``cur_st``. They may
+            overlap in the query; the caller resolves overlaps.
     """
 
     matches: list[BlendMatchModel] = Field(default_factory=list)
@@ -524,9 +546,12 @@ class BlendLookupResponse(BaseModel):
 class PrefetchRequest(BaseModel):
     """Body of ``POST /cache/prefetches`` on the coordinator.
 
-    Warms one MP server's L1 with the chunks of a token sequence. The
-    coordinator forwards the request verbatim to that server, which hashes the
-    tokens into per-rank keys.
+    Asks the coordinator to warm one MP server's L1 with the chunks of a token
+    sequence. The caller describes content by ``token_ids`` -- the unit the
+    cache speaks -- not by internal cache keys, which it cannot construct. The
+    coordinator forwards the request verbatim to that server's own
+    ``POST /cache/prefetches``, which hashes the tokens and expands them into the
+    per-rank keys.
 
     Attributes:
         instance_id: Identifier of the target MP server (must be registered).
@@ -550,7 +575,7 @@ class PrefetchResponse(BaseModel):
         instance_id: The target MP server the prefetch was submitted to.
         request_id: The server's job id to poll via
             ``GET /cache/prefetches/{instance_id}/{request_id}``. Empty when
-            ``status`` is ``"noop"``.
+            ``status`` is ``"noop"`` (nothing to warm).
         chunks: Number of whole chunks submitted to warm.
         status: ``"submitted"`` (a job is in flight) or ``"noop"`` (the
             sequence was shorter than one chunk).
@@ -565,8 +590,9 @@ class PrefetchResponse(BaseModel):
 class PinRequest(BaseModel):
     """Body of ``POST`` / ``DELETE /cache/pins`` on the coordinator.
 
-    Pinning protects the resolved keys from L2 eviction until unpinned. L2 pins
-    are fleet-wide per ``cache_salt``, so no target instance is needed.
+    Pinning protects the resolved keys from L2 eviction until unpinned. The
+    coordinator resolves ``token_ids`` to keys locally; L2 pins are fleet-wide
+    (per ``cache_salt``), so no target instance is needed.
 
     Attributes:
         model_name: Model whose rank fan-out to use when resolving keys.
@@ -586,8 +612,8 @@ class PinResponse(BaseModel):
 
     Attributes:
         requested: Number of whole chunks the token sequence resolved to.
-        affected: Number of L2 keys pinned or unpinned; disambiguated by
-            ``status``.
+        affected: Number of L2 keys pinned (on pin) or unpinned (on unpin);
+            disambiguated by ``status``.
         status: ``"pinned"`` / ``"unpinned"``.
     """
 
@@ -605,7 +631,8 @@ class DeleteRequest(BaseModel):
         world_size: World size selecting the layout and the per-rank fan-out.
         token_ids: Prompt tokens whose complete chunks should be deleted.
         cache_salt: Per-tenant isolation salt applied to the produced keys.
-        tier: Which tier(s) to delete: ``l1``, ``l2``, or ``all`` (both).
+        tier: Which tier(s) to delete: ``l1`` (L1 only), ``l2`` (L2 only), or
+            ``all`` (both). ``l1`` never touches L2 and vice versa.
         force: When True, delete even locked/pinned keys -- bypasses L1
             locks/pins on the node and the coordinator's L2 pin filter.
     """
@@ -625,11 +652,12 @@ class DeleteResponse(BaseModel):
     Attributes:
         instance_id: The target MP server the request was dispatched to.
         requested: Number of whole chunks the token sequence resolved to.
-        affected: Total keys removed across the tiers acted on. A chunk
-            resident in both tiers (``tier=all``) counts in each, so this can
-            exceed ``requested``, which counts chunks.
-        skipped: Total keys refused as locked/pinned (non-force only) -- L1
-            keys the node refused plus L2 keys held back for an L2 pin.
+        affected: Total keys removed across the tiers acted on -- L1 keys deleted
+            by the node plus L2 keys deleted by the coordinator. A chunk resident
+            in both tiers (``tier=all``) contributes to both, so ``affected`` may
+            exceed ``requested`` (which counts chunks, not per-tier keys).
+        skipped: Total keys refused because they were locked/pinned (non-force
+            only) -- L1 keys the node refused plus L2 keys held back for an L2 pin.
         status: ``"deleted"`` / ``"noop"``.
     """
 

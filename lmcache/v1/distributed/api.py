@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Data structures used by the distributed storage manager public functions.
+"""
+Defines the data structures that will be used by the
+distributed storage manager public functions
 
-Could be implemented by native code in the future.
+Could be implemented by native code in the future
 """
 
 # Standard
@@ -25,9 +27,9 @@ logger = init_logger(__name__)
 class Tier(str, enum.Enum):
     """A cache tier.
 
-    Subclasses ``str`` so it compares equal to and serializes as the bare wire
-    value (``Tier.L2 == "l2"``). ``ALL`` is only valid for operations that
-    explicitly support multiple tiers.
+    Subclasses ``str`` so it validates from / compares equal to the bare wire
+    value (``Tier.L2 == "l2"``) and serializes as that value. ``ALL`` is only
+    valid for operations that explicitly support multiple tiers.
     """
 
     L1 = "l1"
@@ -36,11 +38,11 @@ class Tier(str, enum.Enum):
 
 
 class L1BackendType(str, enum.Enum):
-    """Storage medium backing the L1 tier; a closed set, unlike the open L2
-    adapter-type registry.
+    """The storage medium backing the L1 tier (a closed set, unlike L2
+    backends, which are an open adapter-type registry).
 
-    Subclasses ``str`` so it compares equal to and serializes as the bare wire
-    value (``L1BackendType.DRAM == "dram"``).
+    Subclasses ``str`` so it compares equal to and serializes as the bare
+    wire value (``L1BackendType.DRAM == "dram"``).
     """
 
     DRAM = "dram"
@@ -51,9 +53,9 @@ class L1BackendType(str, enum.Enum):
 class TrimPolicy(enum.Enum):
     """How to pick the retained subset of found keys for a prefetch.
 
-    PREFIX keeps the longest contiguous run from index 0; SEGMENTED_PREFIX keeps
-    what loaded despite mid-prefix L2-into-L1 load failures, gaps and all;
-    SPARSE keeps every found key.
+    PREFIX retains the longest contiguous run from index 0; SEGMENTED_PREFIX
+    keeps the keys that loaded when an L2 hit failed to load into L1 mid-prefix
+    (gaps and all); SPARSE retains every found key for an intentional scatter.
     """
 
     PREFIX = enum.auto()
@@ -64,9 +66,13 @@ class TrimPolicy(enum.Enum):
 class PrefetchMode(enum.Enum):
     """The intent of a prefetch request.
 
-    ``LOOKUP`` -- an imminent reader: loaded keys are read-locked for the
-    requesting workers. ``WARM`` -- speculative: loaded keys are retained
-    unlocked so a later lookup can hit them.
+    ``LOOKUP`` -- prefetch for an imminent reader: loaded keys are read-locked
+    for the requesting workers, and whether they persist or are dropped after
+    use follows the configured prefetch policy.
+
+    ``WARM`` -- speculative pre-warm with no imminent reader: loaded keys are
+    retained and left unlocked (immediately resident and evictable), so a later
+    lookup can hit them.
     """
 
     LOOKUP = enum.auto()
@@ -75,30 +81,43 @@ class PrefetchMode(enum.Enum):
 
 @dataclass(frozen=True)
 class ObjectKey:
-    """The unique identifier for an object in the distributed storage manager."""
+    """
+    The unique identifier for an object in the distributed storage manager
+    """
 
     chunk_hash: bytes
-    """Content hash of this chunk."""
+    """ Content hash of this particular chunk """
 
     model_name: str
-    """Name of the model this chunk belongs to.
+    """ Name of the model this chunk belongs to.
 
-    Must not contain ``@``, the L2 adapters' field separator in serialized
-    keys and filenames.
+    Invariant: must not contain ``@``. The L2 adapters use ``@`` as the
+    field separator in serialized keys/filenames and rely on this
+    invariant for unambiguous parsing. HuggingFace model IDs use
+    alphanumerics + ``/-_.`` so this rejects nothing that appears in
+    practice.
     """
 
     kv_rank: int
-    """The rank that uniquely identifies the slice of the KV cache."""
+    """ The rank that uniquely identifies the slice of the KV cache """
 
     object_group_id: int = 0
-    """Index of the object group this chunk belongs to."""
+    """ Index of the object group this chunk belongs to. """
 
     cache_salt: str = ""
-    """Per-user isolation salt; empty keeps the pre-salt serialized key shape.
+    """ Per-user isolation salt. Same content from different users with
+    different cache_salt values produces different ObjectKeys, giving
+    strict per-user cache isolation. Defaults to empty string, in which
+    case serialized keys and filenames match the pre-cache_salt shape
+    (no trailing salt field) — no migration is needed for un-salted
+    deployments.
 
-    Must not contain ``@``, ``/``, ``\\``, or NUL (field separator, path
-    separators, C string terminator), and is capped at 128 chars to stay
-    within ``NAME_MAX`` once model, rank, hash, and extension are added.
+    Invariant: must not contain ``@``, ``/``, ``\\``, or NUL. The L2
+    adapters use ``@`` as the field separator; ``/`` and ``\\`` are
+    filesystem path separators (FS adapter embeds the salt into
+    filenames); NUL terminates C strings (C++ connector). Max length
+    128 to stay well within ``NAME_MAX`` (255) after the model, rank,
+    hash, and extension are added.
     """
 
     _SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
@@ -151,21 +170,45 @@ class ObjectKey:
         local_world_size: int,
         local_rank: int,
     ) -> int:
-        """Compute the kv_rank from the parallelism coordinates.
+        """
+        Compute the kv_rank from world_size and worker_id
 
         Args:
-            world_size: Total number of workers (TP + PP).
-            global_rank: Global worker id, from 0 to world_size - 1.
-            local_world_size: Local world size for this node; must not exceed 8.
-            local_rank: Local rank for this node.
+            world_size (int): The total number of workers (include TP + PP)
+            global_rank (int): The global worker id (from 0 to world_size - 1)
+            local_world_size (int): The local world size (for local node),
+                should NOT be greater than 8
+            local_rank (int): The local world rank (for local node)
 
         Returns:
-            The KV rank used by the object key: the four values packed into
-            8 bits each.
+            The special KV rank (bitmap) used by the objectkey
+
+        Example:
+            In the case of TP=4, PP=2, the TP worker 1 on node 1 has:
+            - world_size = 8
+            - global_rank = 5
+            - local_world_size = 4
+            - local_rank = 1
+
+            The output KV rank is the bitmap:
+            +--head--+
+            |00000000|
+            |00000000|
+            |00000000|
+            |00000000| layers
+            |00001100|
+            |00001100|
+            |00001100|
+            |00001100|
+            +--------+
         """
-        # TODO(ApostaC): in the long run, use a bitmap representation for
-        # asymmetric parallelism (e.g., sharing across different TP/PP
-        # settings). For now this only differentiates parallel setups.
+        # TODO(ApostaC): in the long run, we want to have the above bitmap based
+        # representation for asymmetric parallelism (e.g., sharing across different
+        # TP/PP settings).
+        # For now, let's have a simple implementation that just
+        # differentiate between different parallel setups
+
+        # For each number, we use 8-bit, and pack them together
         return (
             (world_size << 24)
             | (global_rank << 16)
@@ -176,8 +219,8 @@ class ObjectKey:
 
 @dataclass(frozen=True)
 class EncodedObjectKey:
-    """JSON-safe wire form of :class:`ObjectKey`; only ``chunk_hash`` changes,
-    to hex."""
+    """JSON-safe wire form of :class:`ObjectKey` — ``chunk_hash`` is
+    hex-encoded; other fields are preserved verbatim."""
 
     chunk_hash_hex: str
     """Hex-encoded ``ObjectKey.chunk_hash``."""
@@ -186,7 +229,8 @@ class EncodedObjectKey:
     kv_rank: int
 
     object_group_id: int = 0
-    """Defaults to ``0`` so pre-``object_group_id`` payloads still deserialize."""
+    """Defaults to ``0`` so pre-``object_group_id`` wire payloads still
+    deserialize."""
 
     cache_salt: str = ""
 
@@ -194,8 +238,8 @@ class EncodedObjectKey:
         """Recover the corresponding :class:`ObjectKey`.
 
         Raises:
-            ValueError: ``chunk_hash_hex`` is not valid hex, or an
-                :class:`ObjectKey` field invariant is violated.
+            ValueError: ``chunk_hash_hex`` is not valid hex, or one of
+                :class:`ObjectKey`'s field invariants is violated.
         """
         return ObjectKey(
             chunk_hash=bytes.fromhex(self.chunk_hash_hex),
@@ -210,18 +254,17 @@ class EncodedObjectKey:
 class ModuleMemoryCapacity:
     """One memory compartment's configured capacity on this server.
 
-    A compartment is one L1 pool or one L2 adapter -- the same
-    ``(tier, backend)`` axis cache events tag placements with, so capacities
-    and usage totals join without translation.
+    A compartment is the L1 pool of one backing medium, or one L2 adapter --
+    the same ``(tier, backend)`` axis cache events tag placements with.
 
     Attributes:
         tier: ``Tier.L1`` or ``Tier.L2``.
         backend: Medium within the tier (``"dram"``, ``"devdax"``, ``"gds"``,
             or an L2 adapter type name such as ``"s3"``).
-        capacity_bytes: Configured capacity; ``0`` means undeclared, which is
-            unknown rather than full.
-        shared: ``True`` when several instances mount this same pool, so its
-            capacity is fleet-scoped and must not be summed across reporters.
+        capacity_bytes: Configured capacity. ``0`` means undeclared, reported
+            as unknown rather than as full.
+        shared: ``True`` when several instances mount this pool, so its
+            capacity must not be summed across them.
     """
 
     tier: "Tier"
@@ -232,7 +275,8 @@ class ModuleMemoryCapacity:
 
 @dataclass(frozen=True)
 class KeyEntry:
-    """One entry in a :class:`KeyListPage`: the encoded key and its size."""
+    """One entry in a :class:`KeyListPage` including the encoded object
+    key and its object size."""
 
     key: EncodedObjectKey
     size_bytes: int
@@ -246,13 +290,15 @@ class KeyListPage:
     """The keys in the current page."""
 
     next_page_token: str | None
-    """``None`` on the last page; otherwise pass it verbatim to the next
-    call."""
+    """``None`` means this is the last page. Otherwise pass the token
+    verbatim to the next call to fetch the next page."""
 
 
 @dataclass(frozen=True)
 class MemoryLayoutDesc:
-    """Describes the layout of a memory object."""
+    """
+    Describes the layout of a memory object
+    """
 
     shapes: list[torch.Size]
     dtypes: list[torch.dtype]
@@ -268,9 +314,10 @@ class MemoryLayoutDesc:
 class AttnWindowDesc:
     """Per-object-group cross-chunk attention windows, in LMCache chunks.
 
-    ``num_chunks_in_sw[g]`` is the number of trailing prefix chunks object
-    group ``g`` needs for a cache hit: ``-1`` is full attention, ``w >= 1`` a
-    sliding window of ``w`` chunks.
+    ``num_chunks_in_sw[g]`` is the number of trailing prefix chunks that must
+    be present for object group ``g`` to serve a cache hit. ``-1`` means full
+    attention (the whole prefix); ``w >= 1`` is a sliding window of ``w``
+    chunks.
     """
 
     num_chunks_in_sw: list[int]
@@ -302,13 +349,15 @@ class AttnWindowDesc:
             object_group_idx: 0-based object group index.
 
         Returns:
-            True for full attention, False for a bounded sliding window.
+            True if the group attends to the whole prefix, False if it uses a
+            bounded sliding window.
         """
         return self.num_chunks_in_sw[object_group_idx] < 0
 
 
 DEFAULT_ATTN_WINDOW_DESC = AttnWindowDesc(num_chunks_in_sw=[-1])
-"""A single full-attention object group; used when no windows are supplied."""
+"""A single full-attention object group; the default when no per-object-group
+windows are supplied."""
 
 
 @dataclass(frozen=True)

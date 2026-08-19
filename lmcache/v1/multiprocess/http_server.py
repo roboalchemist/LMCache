@@ -57,14 +57,22 @@ from lmcache.v1.multiprocess.server import run_cache_server
 logger = init_logger(__name__)
 
 
-# Set by run_http_server() before startup; a dict so the lifespan closure
-# captures the mutable container.
+# Module-level config holders, set by run_http_server() before FastAPI startup.
+# Stored in a dict so the lifespan closure captures the mutable container.
 _configs: dict = {}
 
 
+# ----------------------------
+# FastAPI lifespan for initialization and cleanup
+# ----------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Start the ZMQ server and cache engine, and tear them down on shutdown."""
+    """
+    Manage the lifecycle of the LMCache HTTP server.
+
+    On startup: Initialize ZMQ server and cache engine.
+    On shutdown: Clean up ZMQ server and cache engine resources.
+    """
     # Startup
     logger.info(
         "Starting LMCache HTTP server... (accelerator available: %s)",
@@ -84,7 +92,9 @@ async def lifespan(app: FastAPI):
     assert result is not None, "run_cache_server returned None with return_engine=True"
     zmq_server, engine = result
 
-    # Plugins receive the server config via LMCACHE_RUNTIME_PLUGIN_CONFIG.
+    # Launch runtime plugins if configured. Plugins receive the full
+    # server config (including HTTP host/port) via the
+    # LMCACHE_RUNTIME_PLUGIN_CONFIG environment variable.
     plugin_launcher = None
     if mp_config.runtime_plugin_config.locations:
         extra_kwargs = {}
@@ -102,19 +112,22 @@ async def lifespan(app: FastAPI):
 
     app.state.zmq_server = zmq_server
     app.state.engine = engine
-    # Typed context the cache handlers resolve via ``get_context``.
+    # Typed per-app context the cache handlers resolve via ``get_context``
+    # (built now that the engine is ready).
     app.state.context = build_context(engine)
     app.state.plugin_launcher = plugin_launcher
 
-    # Register with an MP coordinator when one is configured. Best-effort:
-    # failures are logged and retried, never fatal.
+    # Optionally register this server with an MP coordinator (enabled when
+    # coordinator config has a URL). A generic HTTP client sends the requests;
+    # the keep_registered task registers, heartbeats, and deregisters on
+    # shutdown. Best-effort: failures are logged and retried, never fatal.
     http_config = _configs.get("http")
     coordinator_client = None
     coordinator_registration_task = None
     if coordinator_config.url and http_config is not None:
         coordinator_client = httpx.AsyncClient(timeout=10.0)
-        # Same id as the OTel service.instance.id, so membership matches
-        # metrics and traces.
+        # Canonical id resolved by run_cache_server above; shared with
+        # the OTel service.instance.id so membership matches metrics/traces.
         coordinator_registration_task = asyncio.create_task(
             keep_registered(
                 coordinator_client,
@@ -125,8 +138,8 @@ async def lifespan(app: FastAPI):
                 heartbeat_interval=coordinator_config.heartbeat_interval,
                 p2p_advertised_url=mp_config.p2p_config.advertise_url,
                 mq_port=mp_config.port if mp_config.p2p_config.enabled else 0,
-                # A probe, not a snapshot: adapters come and go at runtime,
-                # so each re-registration re-reads the topology.
+                # A probe, not a snapshot: adapters change at runtime, so a
+                # re-registration must publish the topology as it is then.
                 memory_capacities=engine.storage_manager.get_memory_capacities,
             )
         )
@@ -140,8 +153,8 @@ async def lifespan(app: FastAPI):
             CacheEventSubscriber(
                 sink=HttpCacheEventSink(coordinator_config.url),
                 instance_id=mp_config.instance_id,
-                # Start time, in seconds: fences out placements reported
-                # before a restart, since the pools came back empty.
+                # Server start time: fences out placements this instance
+                # reported before a restart (its pools restarted empty).
                 incarnation=int(time.time()),
                 flush_interval=coordinator_config.event_flush_interval,
             )
@@ -178,10 +191,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="LMCache HTTP API", version="1.0.0", lifespan=lifespan)
 
+# Automatically discover and register all HTTP API endpoints
 registry = HTTPAPIRegistry(app)
 registry.register_all_apis()
 
-# Registered here because auto-discovery finds routers, not exception handlers.
+# Map cache-control domain errors to HTTP responses centrally, so routes need
+# no try/except (auto-discovery finds routers, not exception handlers).
 register_error_handlers(app)
 
 
@@ -193,20 +208,21 @@ def run_http_server(
     coordinator_config: CoordinatorConfig,
 ) -> None:
     """
-    Run the LMCache HTTP server with an integrated MP (ZMQ) server.
+    Run the LMCache HTTP server with integrated MP (ZMQ) server.
 
     Args:
-        http_config: HTTP frontend config.
-        mp_config: ZMQ multiprocess server config.
-        storage_manager_config: Storage manager config.
-        obs_config: Observability config.
-        coordinator_config: MP coordinator config; an empty URL disables
-            registration.
+        http_config: Configuration for the HTTP frontend
+        mp_config: Configuration for the ZMQ multiprocess server
+        storage_manager_config: Configuration for the storage manager
+        obs_config: Configuration for the observability stack
+        coordinator_config: Configuration for MP coordinator registration
+            (an empty URL disables registration)
 
     Raises:
-        ValueError: If P2P is enabled without a coordinator URL or with an L1
-            tier that is not a single registerable memory region, or if
-            coordinator event reporting is enabled while observability is off.
+        ValueError: If P2P is enabled without a coordinator URL, or with an L1
+            tier that is not a single registerable memory region; or if
+            coordinator event reporting is enabled with observability
+            disabled (the cache-event stream rides the event bus).
     """
     if mp_config.p2p_config.enabled:
         if not coordinator_config.url:
