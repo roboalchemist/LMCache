@@ -269,11 +269,14 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
     For a Mamba-hybrid model vLLM inflates the attention block size to align
     with the Mamba page (e.g. 544 for Qwen3.5-0.8B), and that size is used for
     all prefix-caching logic at the scheduler. But at the worker the attention
-    kernel has to run at block size 32 for numerical stability (vLLM #27753,
-    working around the NaN-propagation issue
-    Dao-AILab/flash-attention#1974), so the registered tensor is paged as
+    kernel can run at a smaller block size, so the registered tensor is paged as
 
         ``[#blocks, 2, 32, #heads, head_size]``
+
+    or, for a blocks-first fused-K/V backend, as either
+
+        ``[#blocks, 32, #heads, 2 * head_size]`` (NHD)
+        ``[#blocks, #heads, 32, 2 * head_size]`` (HND)
 
     which makes LMCache detect block size 32, mistake the group for a
     DeepSeek-compression layer (``block size < scheduler block size``), and
@@ -296,19 +299,24 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
             # compression (DeepSeek) belong to other transfer paths.
             get_kv_cache_spec_kind(spec) in _SUBPAGEABLE_ATTENTION_KINDS
             and not _declares_slot_compression(spec)
-            # (num_blocks, 2, block_size, num_heads, head_size) layout whose
-            # block dim disagrees with the scheduler block-id unit -- the
-            # backend re-paged the tensor at its kernel block size.
+            # Split K/V is rank 5 and fused K/V is rank 4. In both cases the
+            # physical kernel block dimension disagrees with the scheduler
+            # block-id unit because the backend re-paged the tensor.
             and isinstance(kv_cache, torch.Tensor)
-            and kv_cache.ndim == 5
-            and kv_cache.shape[2] != spec.block_size
+            and (
+                (kv_cache.ndim == 5 and kv_cache.shape[2] != spec.block_size)
+                or (
+                    kv_cache.ndim == 4
+                    and bool(self._rank4_kernel_block_axes(spec, kv_cache))
+                )
+            )
         )
 
     def apply(
         self,
         spec: KVCacheSpec,
         kv_cache: RegisteredKVCache,
-        _layout_hints: LayoutHints,
+        layout_hints: LayoutHints,
     ) -> torch.Tensor:
         """Re-view ``kv_cache`` at logical-block granularity.
 
@@ -323,18 +331,41 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                 logical block do not tile its page bytes exactly (which would
                 indicate an undeclared packed layout that must not be edited).
         """
-        if not isinstance(kv_cache, torch.Tensor) or kv_cache.shape[1] != 2:
+        if not isinstance(kv_cache, torch.Tensor) or kv_cache.ndim not in (4, 5):
             got = (
                 tuple(kv_cache.shape)
                 if isinstance(kv_cache, torch.Tensor)
                 else type(kv_cache).__name__
             )
             raise ValueError(
-                f"expected a (num_blocks, 2, block_size, num_heads, head_size) "
-                f"attention KV tensor, got {got}"
+                "expected a rank-5 split-K/V or rank-4 fused-K/V attention "
+                f"tensor, got {got}"
             )
         logical_block_size = spec.block_size
-        kernel_block_size = kv_cache.shape[2]
+        kernel_page_bytes = kv_cache.shape[1:].numel() * kv_cache.element_size()
+
+        if kv_cache.ndim == 5:
+            if kv_cache.shape[1] != 2:
+                raise ValueError(
+                    "expected split-K/V attention shape "
+                    "(num_blocks, 2, block_size, num_heads, head_size), got "
+                    f"{tuple(kv_cache.shape)}"
+                )
+            kernel_block_axis = 2
+        else:
+            candidate_axes = self._rank4_kernel_block_axes(spec, kv_cache)
+            if len(candidate_axes) != 1:
+                raise ValueError(
+                    "rank-4 fused-K/V attention tensor must have exactly one "
+                    "middle axis whose kernel pages tile the logical page; got "
+                    f"shape={tuple(kv_cache.shape)}, "
+                    f"logical_block_size={logical_block_size}, "
+                    f"page_size_bytes={spec.page_size_bytes}, "
+                    f"candidate_axes={candidate_axes}"
+                )
+            kernel_block_axis = candidate_axes[0]
+
+        kernel_block_size = kv_cache.shape[kernel_block_axis]
         if logical_block_size % kernel_block_size != 0:
             raise ValueError(
                 f"logical block size {logical_block_size} is not a multiple of "
@@ -348,24 +379,107 @@ class _SubpagedAttentionViewEdit(KVCacheGroupEdit):
                 f"kernel page count {num_kernel_pages} is not a multiple of "
                 f"the logical/kernel block ratio {ratio}"
             )
-        kernel_page_bytes = kv_cache.shape[1:].numel() * kv_cache.element_size()
         if kernel_page_bytes * ratio != spec.page_size_bytes:
             raise ValueError(
                 f"{ratio} kernel pages ({kernel_page_bytes * ratio} bytes) do "
                 f"not tile the logical page ({spec.page_size_bytes} bytes)"
             )
+        num_blocks = num_kernel_pages // ratio
+        if kv_cache.ndim == 4:
+            logical_shape = list(kv_cache.shape)
+            logical_shape[0] = num_blocks
+            logical_shape[kernel_block_axis] = logical_block_size
+            if kv_cache.is_contiguous():
+                return kv_cache.view(*logical_shape)
+            return self._rank4_strided_logical_page_view(
+                kv_cache,
+                logical_shape,
+                kernel_block_axis,
+                ratio,
+                layout_hints,
+            )
+
         if not kv_cache.is_contiguous():
             raise ValueError(
                 "kernel-paged attention KV tensor must be contiguous to "
                 "re-view as logical pages"
             )
 
-        num_blocks = num_kernel_pages // ratio
         elems_per_page = spec.page_size_bytes // kv_cache.element_size()
         num_heads, head_size = _synthetic_attention_shape(
             elems_per_page, logical_block_size
         )
         return kv_cache.view(num_blocks, 2, logical_block_size, num_heads, head_size)
+
+    @staticmethod
+    def _rank4_kernel_block_axes(
+        spec: KVCacheSpec, kv_cache: torch.Tensor
+    ) -> list[int]:
+        """Return middle axes that exactly map kernel pages to a logical page."""
+        logical_block_size = spec.block_size
+        kernel_page_bytes = kv_cache.shape[1:].numel() * kv_cache.element_size()
+        return [
+            axis
+            for axis in (1, 2)
+            if kv_cache.shape[axis] != logical_block_size
+            and logical_block_size % kv_cache.shape[axis] == 0
+            and kernel_page_bytes * (logical_block_size // kv_cache.shape[axis])
+            == spec.page_size_bytes
+        ]
+
+    @staticmethod
+    def _rank4_strided_logical_page_view(
+        kv_cache: torch.Tensor,
+        logical_shape: list[int],
+        kernel_block_axis: int,
+        ratio: int,
+        layout_hints: LayoutHints,
+    ) -> torch.Tensor:
+        """Regroup adjacent dense-NHD kernel pages without copying."""
+        shape = tuple(kv_cache.shape)
+        stride = tuple(kv_cache.stride())
+        kernel_page_elems = kv_cache.shape[1:].numel()
+
+        expected_inner_stride = 1
+        for axis in sorted(range(1, kv_cache.ndim), key=stride.__getitem__):
+            if shape[axis] == 1:
+                continue
+            if stride[axis] != expected_inner_stride:
+                raise ValueError(
+                    "strided fused-K/V kernel page must be a dense permutation; "
+                    f"shape={shape}, stride={stride}, axis={axis}, "
+                    f"expected_stride={expected_inner_stride}"
+                )
+            expected_inner_stride *= shape[axis]
+        if expected_inner_stride != kernel_page_elems:
+            raise ValueError(
+                "strided fused-K/V kernel page does not cover exactly its "
+                f"elements; shape={shape}, stride={stride}, "
+                f"covered={expected_inner_stride}, expected={kernel_page_elems}"
+            )
+        if stride[0] != kernel_page_elems:
+            raise ValueError(
+                "strided fused-K/V kernel pages must be physically adjacent; "
+                f"shape={shape}, stride={stride}, page_elems={kernel_page_elems}"
+            )
+
+        kernel_block_size = shape[kernel_block_axis]
+        if stride[kernel_block_axis] * kernel_block_size != stride[0]:
+            raise ValueError(
+                "strided fused-K/V kernel-block axis must be the outer physical "
+                "axis within each page to regroup it directly; "
+                f"shape={shape}, stride={stride}, "
+                f"kernel_block_axis={kernel_block_axis}"
+            )
+
+        layout_hints["kv_layout"] = "NHD"
+        logical_stride = list(stride)
+        logical_stride[0] *= ratio
+        return kv_cache.as_strided(
+            logical_shape,
+            logical_stride,
+            storage_offset=kv_cache.storage_offset(),
+        )
 
 
 ######################

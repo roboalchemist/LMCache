@@ -37,6 +37,7 @@ from lmcache.v1.multiprocess.group_view import (
     engine_group_layer_indices,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.cuda.staging_config import get_gpu_staging_batch_size
 
 logger = init_logger(__name__)
 
@@ -407,7 +408,7 @@ class GPUCacheContext(BaseCacheContext):
             kv_layer_groups_manager=self.kv_layer_groups_manager_,
             lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
             device=self.device_,
-            max_batch_size=4,
+            max_batch_size=get_gpu_staging_batch_size(),
         )
 
         # GPU streams
